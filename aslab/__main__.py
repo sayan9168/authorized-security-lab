@@ -1,5 +1,8 @@
-from aslab.core.console import Console
+from __future__ import annotations
 
+import sys
+
+from aslab.core.cli import main
 
 if __name__ == "__main__":
-    Console().cmdloop()
+    sys.exit(main())

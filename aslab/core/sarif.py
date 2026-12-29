@@ -5,7 +5,6 @@ from typing import Iterable
 
 from aslab.core.findings import Finding
 
-
 _LEVEL = {"info": "note", "low": "warning", "medium": "warning", "high": "error", "critical": "error"}
 
 
