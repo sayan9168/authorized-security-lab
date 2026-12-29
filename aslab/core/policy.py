@@ -19,6 +19,13 @@ class Policy:
     require_authorized: bool = True
     denied_actions: frozenset[str] = frozenset({"exec", "credential_access", "persistence", "payload_delivery", "exploit_delivery"})
 
+    def is_allowed_target(self, target: str) -> bool:
+        try:
+            self.validate_target(target)
+        except PolicyViolation:
+            return False
+        return True
+
     def validate_target(self, target: str) -> None:
         try:
             address = ip_address(target)

@@ -5,3 +5,7 @@ __pycache__/
 venv/
 .env
 *.log
+.aslab/
+*.db
+reports/
+aslab.toml

@@ -4,10 +4,37 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "authorized-security-lab"
-version = "0.1.0"
+version = "0.2.0"
 description = "Safe, modular security assessment framework for authorized environments"
+readme = "README.md"
 requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "SAYANOX" }]
+keywords = ["security", "assessment", "audit", "tls", "dns", "authorized-testing"]
 dependencies = ["rich>=13.7,<15"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+aslab = "aslab.core.cli:main"
+
+[project.urls]
+Repository = "https://github.com/sayan9168/authorized-security-lab"
+
+[tool.setuptools.packages.find]
+include = ["aslab*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+# Keep the gate small and stable: pyflakes + pycodestyle basics + import order.
+# (Broad-exception / style rules are intentionally not enforced — several
+# call sites deliberately swallow errors to keep a lab session alive.)
+select = ["E", "F", "I"]
+ignore = ["E501"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,18 @@
+# Authorized Security Lab configuration example
+# Copy to ./aslab.toml  (or run: aslab config init)
+# Only assess assets you own or have explicit permission to test.
+
+[lab]
+name = "Authorized Security Lab"
+state_dir = ".aslab"
+
+[listener]
+host = "127.0.0.1"
+port = 8765
+
+[scan]
+workers = 32
+timeout = 0.75
+
+[logging]
+level = "INFO"

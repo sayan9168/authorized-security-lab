@@ -6,7 +6,6 @@ import logging
 import ssl
 import threading
 from datetime import datetime, timezone
-from typing import Callable
 
 from aslab.core.models import Session
 
