@@ -13,6 +13,8 @@ from aslab import __version__
 from aslab.core.audit_chain import AuditChain
 from aslab.core.cli import doctor_report
 from aslab.core.config import LabConfig
+from aslab.core.cronsched import ScheduledTask, ScheduleManager, load_tasks, save_tasks
+from aslab.core.dashboard import DashboardServer
 from aslab.core.findings import FindingStore
 from aslab.core.handler import SessionHandler
 from aslab.core.inventory import AssetInventory
@@ -24,7 +26,7 @@ from aslab.modules.base import Module
 _COMMANDS = [
     "use", "set", "show", "info", "run", "listeners", "sessions", "background",
     "reload", "findings", "inventory", "report", "audit", "config", "doctor",
-    "runs", "version", "clear", "help", "exit", "quit",
+    "schedule", "dashboard", "runs", "version", "clear", "help", "exit", "quit",
 ]
 
 
@@ -51,6 +53,13 @@ class Console(cmd.Cmd):
         self._runs: list[dict[str, Any]] = []
         self._store = JsonStore(self.config.state_path / "state.json")
         self._load_state()
+        self._schedules_path = self.config.state_path / "schedules.json"
+        self.schedule_manager = ScheduleManager(load_tasks(self._schedules_path))
+        self._schedule_stop = threading.Event()
+        self._schedule_thread: threading.Thread | None = None
+        self._dashboard: DashboardServer | None = None
+        if len(self.schedule_manager):
+            self._start_schedule_loop()
 
     # -- persistence --------------------------------------------------------
     def _load_state(self) -> None:
@@ -68,6 +77,37 @@ class Console(cmd.Cmd):
             self._store.write({"findings": self.findings.to_list(), "inventory": self.inventory.to_list()})
         except Exception:
             pass  # state persistence must never break a session
+
+    # -- cron scheduling ------------------------------------------------------
+    def _persist_schedules(self) -> None:
+        try:
+            save_tasks(self._schedules_path, self.schedule_manager.list())
+        except Exception:
+            pass
+
+    def _run_scheduled_task(self, task: ScheduledTask):
+        module = self.loader.create(task.module)
+        for key, value in task.options.items():
+            module.set_option(key, value)
+        result = module.run()
+        self.output.print(f"[cyan][schedule {task.name}][/cyan] {result.message}")
+        self._record_run(module, result)
+        return result
+
+    def _schedule_loop(self) -> None:
+        while not self._schedule_stop.wait(10):
+            try:
+                outcomes = self.schedule_manager.run_due(self._run_scheduled_task)
+            except Exception:
+                continue
+            if outcomes:
+                self._persist_schedules()
+
+    def _start_schedule_loop(self) -> None:
+        if self._schedule_thread is not None and self._schedule_thread.is_alive():
+            return
+        self._schedule_thread = threading.Thread(target=self._schedule_loop, name="aslab-scheduler", daemon=True)
+        self._schedule_thread.start()
 
     def _record_run(self, module: Module, result) -> None:
         entry = {"module": module.name, "status": result.status, "message": result.message}
@@ -417,12 +457,110 @@ class Console(cmd.Cmd):
         """version — print the lab version."""
         self.output.print(f"Authorized Security Lab {__version__}")
 
+    def do_schedule(self, line: str) -> None:
+        """schedule add <name> "<cron>" <module> [KEY=VAL ...] | list | remove <name> | run — manage cron-scheduled module runs."""
+        usage = 'Usage: schedule add <name> "<cron>" <module> [KEY=VAL ...] | schedule list | schedule remove <name> | schedule run'
+        parts = shlex.split(line)
+        if not parts:
+            self.output.print(f"[yellow]{usage}[/yellow]")
+            return
+        action = parts[0]
+        if action == "add":
+            if len(parts) < 4:
+                self.output.print(f"[yellow]{usage}[/yellow]")
+                return
+            name, cron, module_name = parts[1], parts[2], parts[3]
+            options: dict[str, str] = {}
+            for token in parts[4:]:
+                if "=" not in token:
+                    self.output.print(f"[red]Option must be KEY=VALUE, got {token!r}.[/red]")
+                    return
+                key, value = token.split("=", 1)
+                options[key] = value
+            try:
+                self.loader.create(module_name)  # validate the module exists
+                task = self.schedule_manager.add(ScheduledTask(name, cron, module_name, options))
+            except (KeyError, ValueError) as exc:
+                self.output.print(f"[red]{exc}[/red]")
+                return
+            self._persist_schedules()
+            self._start_schedule_loop()
+            nxt = self.schedule_manager.next_run(task)
+            suffix = f" Next run: {nxt.isoformat()}." if nxt else ""
+            self.output.print(f"[green]Schedule '{name}' added ({cron} -> {module_name}).{suffix}[/green]")
+            return
+        if action == "list":
+            if not len(self.schedule_manager):
+                self.output.print('[yellow]No schedules. Add one with: schedule add <name> "0 2 * * *" <module> KEY=VAL[/yellow]')
+                return
+            table = Table(title="Schedules")
+            for col in ("Name", "Cron", "Module", "Next run", "Last status"):
+                table.add_column(col)
+            for task in self.schedule_manager.list():
+                nxt = self.schedule_manager.next_run(task) if task.enabled else None
+                table.add_row(task.name, task.cron, task.module, nxt.isoformat() if nxt else "-", task.last_status or "-")
+            self.output.print(table)
+            return
+        if action == "remove" and len(parts) == 2:
+            removed = self.schedule_manager.remove(parts[1])
+            self._persist_schedules()
+            self.output.print("[green]Removed.[/green]" if removed else "[yellow]Schedule not found.[/yellow]")
+            return
+        if action == "run" and len(parts) == 1:
+            outcomes = self.schedule_manager.run_due(self._run_scheduled_task)
+            self._persist_schedules()
+            self.output.print(f"[cyan]{len(outcomes)} due schedule(s) executed.[/cyan]" if outcomes else "[yellow]No schedules due right now.[/yellow]")
+            return
+        self.output.print(f"[yellow]{usage}[/yellow]")
+
+    def complete_schedule(self, text: str, line: str, begidx: int, endidx: int) -> list[str]:
+        tokens = line.strip().split()
+        if len(tokens) <= 2:
+            return [name for name in ("add", "list", "remove", "run") if name.startswith(text)]
+        if len(tokens) == 3 and tokens[1] == "remove":
+            return [task.name for task in self.schedule_manager.list() if task.name.startswith(text)]
+        return []
+
+    def do_dashboard(self, line: str) -> None:
+        """dashboard [port] | dashboard stop — start/stop the read-only web dashboard."""
+        arg = line.strip()
+        if arg == "stop":
+            if self._dashboard is None:
+                self.output.print("[yellow]Dashboard is not running.[/yellow]")
+                return
+            self._dashboard.stop()
+            self._dashboard = None
+            self.output.print("[cyan]Dashboard stopped.[/cyan]")
+            return
+        if self._dashboard is not None:
+            self.output.print(f"[yellow]Dashboard already running at {self._dashboard.url}[/yellow]")
+            return
+        port = 8088
+        if arg:
+            try:
+                port = int(arg)
+                if not 1 <= port <= 65535:
+                    raise ValueError
+            except ValueError:
+                self.output.print("[yellow]Usage: dashboard [port] | dashboard stop[/yellow]")
+                return
+        self._dashboard = DashboardServer(
+            self.findings, self.inventory, self.loader, host=self.config.listener_host, port=port
+        )
+        url = self._dashboard.start()
+        self.audit_chain.append("console", "dashboard:start", "ok", {"url": url})
+        self.output.print(f"[green]Dashboard: {url}[/green] (read-only — 'dashboard stop' to stop)")
+
     def do_clear(self, _: str) -> None:
         """clear — clear the terminal."""
         self.output.clear()
 
     def do_exit(self, _: str) -> bool:
         """exit — stop services and quit."""
+        self._schedule_stop.set()
+        if self._dashboard is not None:
+            self._dashboard.stop()
+            self._dashboard = None
         self.handler.stop()
         return True
 

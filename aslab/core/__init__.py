@@ -4,6 +4,8 @@ from .audit_chain import AuditChain, AuditEntry
 from .bas import SafeBASRunner, ScenarioStep
 from .config import LabConfig
 from .correlation import Correlation, CorrelationEngine
+from .cronsched import CronExpression, ScheduledTask, ScheduleManager
+from .dashboard import DashboardServer
 from .events import Event, EventBus
 from .findings import Finding, FindingStore
 from .inventory import Asset, AssetInventory
@@ -25,6 +27,8 @@ __all__ = [
     "AuditEntry",
     "Correlation",
     "CorrelationEngine",
+    "CronExpression",
+    "DashboardServer",
     "Event",
     "EventBus",
     "Finding",
@@ -43,9 +47,11 @@ __all__ = [
     "ReportGenerator",
     "Role",
     "SafeBASRunner",
+    "ScheduleManager",
     "ScenarioScheduler",
     "ScheduledJob",
     "ScheduledScenario",
+    "ScheduledTask",
     "ScenarioStep",
     "SQLiteStore",
 ]

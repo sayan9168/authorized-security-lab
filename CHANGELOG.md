@@ -3,6 +3,34 @@
 All notable changes to Authorized Security Lab are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.3.0] - 2026-12-29
+
+### Added
+
+- `scanner/ssh_audit`: SSH banner parsing and KEXINIT algorithm listing
+  (KEX, host keys, ciphers, MACs, compression) with weak-crypto findings
+  (SHA-1/group1 KEX, ssh-dss, legacy ssh-rsa, arcfour/3des/blowfish ciphers,
+  MD5/SHA1-96 MACs, hmac-sha1, zlib compression, outdated OpenSSH).
+- `scanner/cms_detect`: bounded CMS fingerprinting (WordPress, Joomla,
+  Drupal, Ghost, Shopify, Wix) from generator meta, asset paths and
+  headers, plus status-only exposure checks for `/.git/HEAD`, `/.env`
+  and `/wp-json/`.
+- Cron scheduling (`aslab/core/cronsched.py`): 5-field cron expressions
+  (`*`, lists, ranges, steps; dom/dow OR rule, Sunday 0/7), `next_after`,
+  `ScheduleManager` with once-per-minute due semantics, JSON persistence
+  in `.aslab/schedules.json`.
+- CLI: `aslab ssh`, `aslab cms`, `aslab serve`, and
+  `aslab schedule add|list|remove|run` (with `--force`).
+- Console: `schedule add|list|remove|run` (background thread executes due
+  jobs and records findings) and `dashboard [port]|stop`.
+- Read-only web dashboard (`aslab/core/dashboard.py`, stdlib
+  `http.server`): `/`, `/api/status`, `/api/modules`, `/api/findings`,
+  `/api/inventory`, `/healthz`.
+
+### Changed
+
+- Version bumped to 0.3.0; six built-in scanner modules; 50 tests.
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

@@ -3,11 +3,17 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 from aslab import __version__
 from aslab.core.config import LabConfig
+from aslab.core.cronsched import ScheduledTask, ScheduleManager, load_tasks, save_tasks
+from aslab.core.dashboard import DashboardServer
+from aslab.core.findings import FindingStore
+from aslab.core.inventory import AssetInventory
 from aslab.core.loader import ModuleLoader
+from aslab.core.persistence import JsonStore
 
 
 def _make_module(name: str, options: dict[str, str]):
@@ -42,6 +48,17 @@ def _print_result(result, as_json: bool) -> int:
             cert = data["certificate"]
             print(f"TLS: {data.get('tls_version')} via {data.get('cipher')}")
             print(f"Expires: {cert.get('not_after')} ({cert.get('days_until_expiry')} day(s) left)")
+        if data.get("banner"):
+            banner = data["banner"]
+            print(f"SSH banner: {banner.get('raw', '')}")
+            if data.get("algorithms"):
+                algos = data["algorithms"]
+                print(f"KEX: {', '.join(algos.get('kex_algorithms', []))}")
+                print(f"Host keys: {', '.join(algos.get('server_host_key_algorithms', []))}")
+        if data.get("detected_cms"):
+            for entry in data["detected_cms"]:
+                version = f" {entry['version']}" if entry.get("version") else ""
+                print(f"CMS: {entry['name']}{version} ({'; '.join(entry.get('evidence', []))})")
         for finding in data.get("findings", []):
             print(f"[{finding.get('severity', 'info').upper()}] {finding.get('title')} — {finding.get('description', '')}")
     return 0 if result.status == "ok" else 1
@@ -87,6 +104,20 @@ def build_parser() -> argparse.ArgumentParser:
     dns.add_argument("--json", action="store_true")
     dns.set_defaults(func=lambda a: _run_module("scanner/dns_audit", {"HOST": a.host}, a.json))
 
+    ssh = sub.add_parser("ssh", help="SSH banner + algorithm audit")
+    ssh.add_argument("host")
+    ssh.add_argument("--port", default="22")
+    ssh.add_argument("--timeout", default="5")
+    ssh.add_argument("--no-kexinfo", action="store_true", help="banner only, skip KEXINIT algorithm listing")
+    ssh.add_argument("--json", action="store_true")
+    ssh.set_defaults(func=lambda a: _run_module("scanner/ssh_audit", {"HOST": a.host, "PORT": a.port, "TIMEOUT": a.timeout, "KEXINFO": "false" if a.no_kexinfo else "true"}, a.json))
+
+    cms = sub.add_parser("cms", help="safe CMS fingerprint + exposure audit")
+    cms.add_argument("target", help="host or http(s):// URL")
+    cms.add_argument("--timeout", default="5")
+    cms.add_argument("--json", action="store_true")
+    cms.set_defaults(func=lambda a: _run_module("scanner/cms_detect", {"TARGET": a.target, "TIMEOUT": a.timeout}, a.json))
+
     modules = sub.add_parser("modules", help="list discovered modules")
     modules.add_argument("--json", action="store_true")
     modules.set_defaults(func=lambda a: _cmd_modules(a.json))
@@ -103,6 +134,29 @@ def build_parser() -> argparse.ArgumentParser:
     init = config_sub.add_parser("init", help="write a starter aslab.toml")
     init.add_argument("path", nargs="?", default="aslab.toml")
     init.set_defaults(func=lambda a: _cmd_config_init(a.path))
+
+    serve = sub.add_parser("serve", help="start the read-only web dashboard")
+    serve.add_argument("--host", default="127.0.0.1", help="bind address (use 0.0.0.0 for LAN/preview access)")
+    serve.add_argument("--port", type=int, default=8088)
+    serve.set_defaults(func=lambda a: _cmd_serve(a.host, a.port))
+
+    schedule = sub.add_parser("schedule", help="cron-schedule module runs (stored in .aslab/schedules.json)")
+    schedule_sub = schedule.add_subparsers(dest="schedule_command")
+    sched_add = schedule_sub.add_parser("add", help='add a schedule: aslab schedule add NAME "CRON" MODULE KEY=VAL ...')
+    sched_add.add_argument("name")
+    sched_add.add_argument("cron", help='5-field cron expression, e.g. "0 2 * * *"')
+    sched_add.add_argument("module", help="module name, e.g. scanner/port_scan")
+    sched_add.add_argument("options", nargs="*", help="module options as KEY=VALUE")
+    sched_add.set_defaults(func=lambda a: _cmd_schedule_add(a.name, a.cron, a.module, a.options))
+    sched_list = schedule_sub.add_parser("list", help="list schedules with next run times")
+    sched_list.add_argument("--json", action="store_true")
+    sched_list.set_defaults(func=lambda a: _cmd_schedule_list(a.json))
+    sched_remove = schedule_sub.add_parser("remove", help="remove a schedule by name")
+    sched_remove.add_argument("name")
+    sched_remove.set_defaults(func=lambda a: _cmd_schedule_remove(a.name))
+    sched_run = schedule_sub.add_parser("run", help="run schedules that are due now (or all with --force)")
+    sched_run.add_argument("--force", action="store_true", help="run every enabled schedule regardless of cron")
+    sched_run.set_defaults(func=lambda a: _cmd_schedule_run(a.force))
     return parser
 
 
@@ -197,13 +251,135 @@ def _cmd_config_init(path: str) -> int:
     return 0
 
 
+def _schedule_path() -> Path:
+    return LabConfig.load().state_path / "schedules.json"
+
+
+def _module_executor(loader: ModuleLoader):
+    def execute(task: ScheduledTask):
+        module = loader.create(task.module)
+        for key, value in task.options.items():
+            module.set_option(key, value)
+        result = module.run()
+        print(f"[{task.name}] {result.message}")
+        return result
+
+    return execute
+
+
+def _parse_option_tokens(tokens: list[str]) -> dict[str, str] | None:
+    options: dict[str, str] = {}
+    for token in tokens:
+        if "=" not in token:
+            print(f"error: option must be KEY=VALUE, got {token!r}", file=sys.stderr)
+            return None
+        key, value = token.split("=", 1)
+        options[key] = value
+    return options
+
+
+def _cmd_schedule_add(name: str, cron: str, module_name: str, option_tokens: list[str]) -> int:
+    options = _parse_option_tokens(option_tokens)
+    if options is None:
+        return 2
+    manager = ScheduleManager(load_tasks(_schedule_path()))
+    try:
+        ModuleLoader().create(module_name)  # validate the module exists (instance discarded)
+        task = manager.add(ScheduledTask(name, cron, module_name, options))
+    except (KeyError, RuntimeError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    save_tasks(_schedule_path(), manager.list())
+    nxt = manager.next_run(task)
+    print(f"Schedule '{name}' added: {cron} -> {module_name}" + (f" (next: {nxt.isoformat()})" if nxt else ""))
+    return 0
+
+
+def _cmd_schedule_list(as_json: bool) -> int:
+    manager = ScheduleManager(load_tasks(_schedule_path()))
+    rows = []
+    for task in manager.list():
+        nxt = manager.next_run(task) if task.enabled else None
+        rows.append(
+            {
+                "name": task.name,
+                "cron": task.cron,
+                "module": task.module,
+                "options": task.options,
+                "enabled": task.enabled,
+                "next_run": nxt.isoformat() if nxt else None,
+                "last_run": task.last_run,
+                "last_status": task.last_status,
+            }
+        )
+    if as_json:
+        print(json.dumps({"schedules": rows}, indent=2, sort_keys=True))
+    elif not rows:
+        print("No schedules. Add one: aslab schedule add NAME \"0 2 * * *\" scanner/port_scan RHOST=127.0.0.1")
+    else:
+        for row in rows:
+            print(
+                f"{row['name']:<16} {row['cron']:<18} {row['module']:<22} "
+                f"next={row['next_run'] or '-'} last_status={row['last_status'] or '-'}"
+            )
+    return 0
+
+
+def _cmd_schedule_remove(name: str) -> int:
+    manager = ScheduleManager(load_tasks(_schedule_path()))
+    if not manager.remove(name):
+        print(f"error: schedule not found: {name}", file=sys.stderr)
+        return 1
+    save_tasks(_schedule_path(), manager.list())
+    print(f"Schedule '{name}' removed.")
+    return 0
+
+
+def _cmd_schedule_run(force: bool) -> int:
+    loader = ModuleLoader()
+    loader.discover()
+    manager = ScheduleManager(load_tasks(_schedule_path()))
+    executor = _module_executor(loader)
+    outcomes = manager.run_all(executor) if force else manager.run_due(executor)
+    save_tasks(_schedule_path(), manager.list())
+    for task, status in outcomes:
+        print(f"{task.name}: {status}")
+    if not outcomes:
+        print("No schedules due right now. Use --force to run all enabled schedules.")
+    return 0
+
+
+def _cmd_serve(host: str, port: int) -> int:
+    cfg = LabConfig.load()
+    loader = ModuleLoader()
+    loader.discover()
+    state = JsonStore(cfg.state_path / "state.json").read()
+    findings = FindingStore()
+    for row in state.get("findings", []):
+        if isinstance(row, dict):
+            findings.add_dict(row)
+    inventory = AssetInventory.from_list(state.get("inventory", [])) if isinstance(state.get("inventory"), list) else AssetInventory()
+    server = DashboardServer(findings, inventory, loader, host=host, port=port)
+    url = server.start()
+    print(f"Authorized Security Lab dashboard: {url}")
+    print("Read-only. Press Ctrl+C to stop.")
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        print("\nStopping dashboard...")
+    finally:
+        server.stop()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     func = getattr(args, "func", None)
     if func is None:
-        # No subcommand (or bare `config`): interactive console / help.
-        if getattr(args, "command", None) == "config":
+        # No subcommand (or bare `config`/`schedule`): interactive console / help.
+        if getattr(args, "command", None) in {"config", "schedule"}:
             parser.print_help()
             return 2
         return _cmd_repl(args)
